@@ -22,6 +22,7 @@ import {
   TIMEZONE,
 } from './config.js';
 import { materializeContainerJson } from './container-config.js';
+import { readEnvFile } from './env.js';
 import { getContainerConfig } from './db/container-configs.js';
 import { updateContainerConfigScalars } from './db/container-configs.js';
 import { CONTAINER_RUNTIME_BIN, hostGatewayArgs, readonlyMountArgs, stopContainer } from './container-runtime.js';
@@ -425,12 +426,24 @@ function selectedSkillNames(containerConfig: import('./container-config.js').Con
     : [];
 }
 
+/**
+ * Remove a `-e KEY=...` pair from a docker `run` argument array, in place.
+ * Iterates back-to-front so splicing doesn't shift indices we haven't seen.
+ */
+function stripEnvArg(args: string[], key: string): void {
+  for (let i = args.length - 2; i >= 0; i--) {
+    if (args[i] === '-e' && args[i + 1].startsWith(`${key}=`)) {
+      args.splice(i, 2);
+    }
+  }
+}
+
 async function buildContainerArgs(
   mounts: VolumeMount[],
   containerName: string,
   agentGroup: AgentGroup,
   containerConfig: import('./container-config.js').ContainerConfig,
-  _provider: string,
+  provider: string,
   providerContribution: ProviderContainerContribution,
   agentIdentifier?: string,
 ): Promise<string[]> {
@@ -497,6 +510,27 @@ async function buildContainerArgs(
     throw new Error('OneCLI gateway not applied — refusing to spawn container without credentials');
   }
   log.info('OneCLI gateway applied', { containerName });
+
+  // Anthropic OAuth / Claude subscription mode.
+  //
+  // The OneCLI gateway unconditionally injects `ANTHROPIC_API_KEY=placeholder`
+  // into the container env, which makes the Claude SDK send an `x-api-key`
+  // header. Anthropic rejects ANY request carrying `x-api-key` when the stored
+  // credential is an OAuth subscription token (`sk-ant-oat…`), even alongside a
+  // valid `Authorization: Bearer` — so the placeholder x-api-key must not be
+  // sent at all. We swap it for `ANTHROPIC_AUTH_TOKEN=placeholder`, which makes
+  // the SDK send `Authorization: Bearer placeholder` (and no x-api-key); OneCLI
+  // then rewrites that header to the real token via a generic vault secret.
+  //
+  // Gated on `.env` ANTHROPIC_AUTH_MODE=oauth and the claude provider only.
+  // Runs AFTER applyContainerConfig so it overrides the gateway's env.
+  if (provider === 'claude' && readEnvFile(['ANTHROPIC_AUTH_MODE']).ANTHROPIC_AUTH_MODE?.toLowerCase() === 'oauth') {
+    stripEnvArg(args, 'ANTHROPIC_API_KEY');
+    args.push('-e', 'ANTHROPIC_AUTH_TOKEN=placeholder');
+    log.info('Anthropic OAuth mode: swapped ANTHROPIC_API_KEY for ANTHROPIC_AUTH_TOKEN', {
+      containerName,
+    });
+  }
 
   // Override entrypoint: run v2 entry point directly via Bun (no tsc, no stdin).
   args.push('--entrypoint', 'bash');
