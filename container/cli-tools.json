@@ -6,7 +6,12 @@
   },
   {
     "name": "@anthropic-ai/claude-code",
-    "version": "2.1.197",
+    "version": "2.1.224",
+    "onlyBuilt": true
+  },
+  {
+    "name": "@openai/codex",
+    "version": "0.145.0",
     "onlyBuilt": true
   },
   {
