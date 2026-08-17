@@ -10,6 +10,7 @@ import { promisify } from 'util';
 
 import { OneCLI } from '@onecli-sh/sdk';
 
+import { readEnvFile } from './env.js';
 import {
   CONTAINER_CPU_LIMIT,
   CONTAINER_IMAGE,
