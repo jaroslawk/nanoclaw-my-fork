@@ -3,6 +3,8 @@ import path from 'path';
 import { spawn, type ChildProcess } from 'child_process';
 import { createInterface, type Interface as ReadlineInterface } from 'readline';
 
+import type { McpServerConfig } from './types.js';
+
 // Cap Codex's project-doc loading (AGENTS.md). The host-side composer
 // (src/providers/codex-agents-md.ts) enforces the same cap at compose time —
 // host and container share no modules, so the constant lives in both.
@@ -67,6 +69,25 @@ export interface CodexMcpServer {
   command: string;
   args?: string[];
   env?: Record<string, string>;
+}
+
+/**
+ * Codex's config.toml `[mcp_servers.*]` section only describes a *spawned*
+ * process (command/args/env) — there is no launch shape for the remote HTTP
+ * variant of `McpServerConfig`. Narrow to the stdio servers and say so, rather
+ * than emitting a `command = undefined` line that makes the app-server fail to
+ * start with every MCP server lost, not just the unsupported one.
+ */
+function stdioMcpServers(servers: Record<string, McpServerConfig>): Record<string, CodexMcpServer> {
+  const stdio: Record<string, CodexMcpServer> = {};
+  for (const [name, config] of Object.entries(servers)) {
+    if (config.type === 'http') {
+      log(`Skipping MCP server '${name}': codex config.toml has no launch shape for remote HTTP servers`);
+      continue;
+    }
+    stdio[name] = { command: config.command, args: config.args, env: config.env };
+  }
+  return stdio;
 }
 
 export type CodexReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
@@ -381,10 +402,11 @@ export function attachCodexAutoApproval(server: AppServer): void {
 }
 
 export function writeCodexConfigToml(
-  servers: Record<string, CodexMcpServer>,
+  mcpServers: Record<string, McpServerConfig>,
   memorySessionHook: CodexMemorySessionHook,
   opts: { model?: string; effort?: string } = {},
 ): void {
+  const servers = stdioMcpServers(mcpServers);
   const codexConfigDir = path.join(process.env.HOME || '/home/node', '.codex');
   fs.mkdirSync(codexConfigDir, { recursive: true });
   const configTomlPath = path.join(codexConfigDir, 'config.toml');
