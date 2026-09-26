@@ -1,6 +1,7 @@
 import { normalizeGatewayApprovalSummary } from '../gateway-approval-summary.js';
 /** OneCLI typed configuration and supervised native approval adapter. */
 import { OneCLI, ApprovalClient, type ContainerConfig, type ApprovalRequest } from '@onecli-sh/sdk';
+import { execFileSync } from 'node:child_process';
 
 import { DATA_DIR } from '../config.js';
 import { combinedCaBundle, stageOnecliFile } from './onecli-files.js';
@@ -35,6 +36,49 @@ let probing = false;
 
 type OneCLIContribution = Omit<GatewayContribution, 'networkAccess'>;
 type GatewayMount = NonNullable<GatewayContribution['mounts']>[number];
+
+const CODEX_AUTH_PATH = '/home/node/.codex/auth.json';
+
+/** Codex uses this local ID for workspace routing; OneCLI only replaces credentials on the wire. */
+export function withCodexAccountId(config: ContainerConfig, accountId: string): ContainerConfig {
+  return {
+    ...config,
+    credentialStubs: config.credentialStubs?.map((stub) => {
+      if (stub.containerPath !== CODEX_AUTH_PATH) return stub;
+      const auth = JSON.parse(stub.content) as { auth_mode?: string; tokens?: Record<string, unknown> };
+      if (auth.auth_mode !== 'chatgpt' || auth.tokens?.account_id !== 'onecli-managed') return stub;
+      return {
+        ...stub,
+        content: JSON.stringify({ ...auth, tokens: { ...auth.tokens, account_id: accountId } }),
+      };
+    }),
+  };
+}
+
+function needsCodexAccountId(config: ContainerConfig): boolean {
+  const stub = config.credentialStubs?.find((item) => item.containerPath === CODEX_AUTH_PATH);
+  if (!stub) return false;
+  const auth = JSON.parse(stub.content) as { auth_mode?: string; tokens?: { account_id?: string } };
+  return auth.auth_mode === 'chatgpt' && auth.tokens?.account_id === 'onecli-managed';
+}
+
+function discoverCodexAccountId(agentGroupId: string): string {
+  const output = execFileSync(
+    'onecli',
+    ['run', '--agent', agentGroupId, '--', 'curl', '-fsS', 'https://chatgpt.com/backend-api/wham/accounts/check'],
+    { encoding: 'utf8', timeout: 20_000, maxBuffer: 4 * 1024 * 1024 },
+  );
+  const start = output.indexOf('{'); // onecli prints a short connection notice before curl's JSON.
+  const discovery = JSON.parse(output.slice(start)) as {
+    default_account_id?: string;
+    accounts?: Array<{ id?: string }>;
+  };
+  const accountId = discovery.default_account_id;
+  if (!accountId || !discovery.accounts?.some((account) => account.id === accountId)) {
+    throw new Error('Codex account is missing from ChatGPT workspace discovery');
+  }
+  return accountId;
+}
 
 /** Stage immutable per-content files; SDK temporary basenames are shared across agents. */
 export function contributionFromConfig(
@@ -122,7 +166,10 @@ async function ensureSession(input: GatewaySessionInput, signal: AbortSignal): P
   // The OneCLI agent identifier is always the agent group id — stable across
   // sessions and reversible via getAgentGroup() for approval routing.
   await onecli.ensureAgent({ name: input.groupName, identifier: input.key.agentGroupId });
-  const config = await onecli.getContainerConfig({ agent: input.key.agentGroupId });
+  let config = await onecli.getContainerConfig({ agent: input.key.agentGroupId });
+  if (needsCodexAccountId(config)) {
+    config = withCodexAccountId(config, discoverCodexAccountId(input.key.agentGroupId));
+  }
   log.info('OneCLI gateway applied', { agentGroupId: input.key.agentGroupId, sessionId: input.key.sessionId });
   return {
     ...monitorLease(signal),

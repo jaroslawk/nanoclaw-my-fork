@@ -54,7 +54,7 @@ vi.mock('../env.js', () => ({
   }),
 }));
 
-import { contributionFromConfig, withProviderEnv } from './onecli.js';
+import { contributionFromConfig, withCodexAccountId, withProviderEnv } from './onecli.js';
 import { getGatewayProviderRegistration } from './gateway-provider-registry.js';
 
 const provider = getGatewayProviderRegistration('onecli')!;
@@ -193,6 +193,31 @@ describe('OneCLI gateway package', () => {
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it('gives Codex the discovered account ID while preserving gateway-managed tokens', () => {
+    const config = {
+      env: {},
+      caCertificate: 'CA',
+      caCertificateContainerPath: '/tmp/ca.pem',
+      credentialStubs: [
+        {
+          containerPath: '/home/node/.codex/auth.json',
+          content: JSON.stringify({
+            auth_mode: 'chatgpt',
+            tokens: { account_id: 'onecli-managed', access_token: 'onecli-managed' },
+          }),
+        },
+        { containerPath: '/other/stub.json', content: 'unchanged' },
+      ],
+    };
+    const updated = withCodexAccountId(config, 'discovered-account');
+    expect(JSON.parse(updated.credentialStubs![0].content)).toEqual({
+      auth_mode: 'chatgpt',
+      tokens: { account_id: 'discovered-account', access_token: 'onecli-managed' },
+    });
+    expect(updated.credentialStubs![1]).toBe(config.credentialStubs[1]);
+    expect(config.credentialStubs[0].content).toContain('onecli-managed');
   });
 
   it('propagates approval startup failure so core can reconnect', async () => {

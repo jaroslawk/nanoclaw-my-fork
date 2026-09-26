@@ -1,129 +1,303 @@
-/**
- * OneCLI — the built-in gateway provider.
- *
- * The same wiring the spawn path always did (ensure the agent exists
- * gateway-side, fetch the per-session container config, treat "not applied" as
- * a transient hard failure), with one change: the contribution crosses into
- * the spec as TYPED env and mounts, merged before validation, instead of raw
- * docker flags appended after it.
- *
- * The SDK's apply surface still emits argv, so this provider parses it at the
- * boundary. The grammar is closed and known from the SDK source: with
- * `addHostMapping: false` it emits exactly `-e KEY=VALUE` pairs (proxy env,
- * CA bundle pointers) and `-v host:container[:ro]` mounts (the CA
- * certificate, credential stub FILES — stubs never ride env). Anything else
- * refuses the spawn: nothing gets to ride raw argv around the spec again. A
- * typed SDK config surface is the successor that deletes this parser.
- */
-import { OneCLI } from '@onecli-sh/sdk';
+import { normalizeGatewayApprovalSummary } from '../gateway-approval-summary.js';
+/** OneCLI typed configuration and supervised native approval adapter. */
+import { OneCLI, ApprovalClient, type ContainerConfig, type ApprovalRequest } from '@onecli-sh/sdk';
+import { execFileSync } from 'node:child_process';
 
-import { ONECLI_API_KEY, ONECLI_URL } from '../config.js';
-import type { MountSpec } from '../drivers/types.js';
+import { DATA_DIR } from '../config.js';
+import { combinedCaBundle, stageOnecliFile } from './onecli-files.js';
 import { readEnvFile } from '../env.js';
 import { log } from '../log.js';
 
 import {
   registerGatewayProvider,
   type GatewayApprovalRequest,
-  type GatewayApprovalSource,
+  type GatewayApprovalScope,
   type GatewayContribution,
+  type GatewaySessionInput,
+  type GatewaySessionLease,
 } from './gateway-provider-registry.js';
 
-const onecli = new OneCLI({ url: ONECLI_URL, apiKey: ONECLI_API_KEY });
+const env = readEnvFile([
+  'ONECLI_URL',
+  'ONECLI_API_KEY',
+  'ONECLI_GATEWAY_CONTAINER',
+  'ANTHROPIC_BASE_URL',
+  'ONECLI_CONSOLE_URL',
+]);
+const onecliUrl = process.env.ONECLI_URL || env.ONECLI_URL;
+const onecliApiKey = process.env.ONECLI_API_KEY || env.ONECLI_API_KEY;
+const gatewayContainer = process.env.ONECLI_GATEWAY_CONTAINER || env.ONECLI_GATEWAY_CONTAINER || 'onecli';
+const anthropicBaseUrl = process.env.ANTHROPIC_BASE_URL || env.ANTHROPIC_BASE_URL;
+const onecli = new OneCLI({ url: onecliUrl, apiKey: onecliApiKey });
+const healthUrl = new URL('/v1/health', onecliUrl || 'https://api.onecli.sh').toString();
+const liveLeases = new Set<{ unavailable?: string; notify?: (reason: string) => void }>();
+let healthTimer: NodeJS.Timeout | null = null;
+let probing = false;
 
-/** Argv → typed contribution. Exported for its tests; the grammar is closed. */
-export function contributionFromArgs(args: readonly string[], groupScope: string): GatewayContribution {
-  const env: Record<string, string> = {};
-  const mounts: MountSpec[] = [];
-  for (let i = 0; i < args.length; i += 2) {
-    const flag = args[i];
-    const value = args[i + 1];
-    if (flag === '-e' && value?.includes('=')) {
-      const eq = value.indexOf('=');
-      env[value.slice(0, eq)] = value.slice(eq + 1);
-      continue;
-    }
-    if (flag === '-v' && value) {
-      const parts = value.split(':');
-      if (parts.length >= 2 && parts.length <= 3 && (parts[2] === undefined || parts[2] === 'ro')) {
-        mounts.push({
-          class: 'allowlisted-extra',
-          hostPath: parts[0],
-          containerPath: parts[1],
-          mode: parts[2] === 'ro' ? 'ro' : 'rw',
-          groupScope,
-        });
-        continue;
-      }
-    }
-    // Fail-closed on grammar drift: an SDK that starts emitting a flag this
-    // parser cannot type must break the spawn loudly, not smuggle argv.
-    throw new Error(`OneCLI gateway emitted argv this seam cannot type: '${flag} ${value ?? ''}'`);
+type OneCLIContribution = Omit<GatewayContribution, 'networkAccess'>;
+type GatewayMount = NonNullable<GatewayContribution['mounts']>[number];
+
+const CODEX_AUTH_PATH = '/home/node/.codex/auth.json';
+
+/** Codex uses this local ID for workspace routing; OneCLI only replaces credentials on the wire. */
+export function withCodexAccountId(config: ContainerConfig, accountId: string): ContainerConfig {
+  return {
+    ...config,
+    credentialStubs: config.credentialStubs?.map((stub) => {
+      if (stub.containerPath !== CODEX_AUTH_PATH) return stub;
+      const auth = JSON.parse(stub.content) as { auth_mode?: string; tokens?: Record<string, unknown> };
+      if (auth.auth_mode !== 'chatgpt' || auth.tokens?.account_id !== 'onecli-managed') return stub;
+      return {
+        ...stub,
+        content: JSON.stringify({ ...auth, tokens: { ...auth.tokens, account_id: accountId } }),
+      };
+    }),
+  };
+}
+
+function needsCodexAccountId(config: ContainerConfig): boolean {
+  const stub = config.credentialStubs?.find((item) => item.containerPath === CODEX_AUTH_PATH);
+  if (!stub) return false;
+  const auth = JSON.parse(stub.content) as { auth_mode?: string; tokens?: { account_id?: string } };
+  return auth.auth_mode === 'chatgpt' && auth.tokens?.account_id === 'onecli-managed';
+}
+
+function discoverCodexAccountId(agentGroupId: string): string {
+  const output = execFileSync(
+    'onecli',
+    ['run', '--agent', agentGroupId, '--', 'curl', '-fsS', 'https://chatgpt.com/backend-api/wham/accounts/check'],
+    { encoding: 'utf8', timeout: 20_000, maxBuffer: 4 * 1024 * 1024 },
+  );
+  const start = output.indexOf('{'); // onecli prints a short connection notice before curl's JSON.
+  const discovery = JSON.parse(output.slice(start)) as {
+    default_account_id?: string;
+    accounts?: Array<{ id?: string }>;
+  };
+  const accountId = discovery.default_account_id;
+  if (!accountId || !discovery.accounts?.some((account) => account.id === accountId)) {
+    throw new Error('Codex account is missing from ChatGPT workspace discovery');
   }
+  return accountId;
+}
+
+/** Stage immutable per-content files; SDK temporary basenames are shared across agents. */
+export function contributionFromConfig(
+  config: ContainerConfig,
+  groupScope: string,
+  dataDir = DATA_DIR,
+): OneCLIContribution {
+  const env = { ...config.env };
+  const mounts: GatewayMount[] = [];
+  const mount = (kind: 'ca' | 'combined' | 'stub', content: string, containerPath: string) => {
+    mounts.push({
+      class: 'allowlisted-extra',
+      hostPath: stageOnecliFile(dataDir, kind, content),
+      containerPath,
+      mode: 'ro',
+      groupScope,
+    });
+  };
+  mount('ca', config.caCertificate, config.caCertificateContainerPath);
+  const combined = combinedCaBundle(config.caCertificate);
+  if (combined) {
+    const target = '/tmp/onecli-combined-ca.pem';
+    mount('combined', combined, target);
+    env.SSL_CERT_FILE = target;
+    env.DENO_CERT = target;
+  }
+  for (const stub of config.credentialStubs ?? []) mount('stub', stub.content, stub.containerPath);
   return { env, mounts };
 }
 
-/**
- * Anthropic OAuth / Claude subscription mode.
- *
- * The OneCLI gateway unconditionally injects `ANTHROPIC_API_KEY=placeholder`,
- * which makes the Claude SDK send an `x-api-key` header. Anthropic rejects ANY
- * request carrying `x-api-key` when the stored credential is an OAuth
- * subscription token (`sk-ant-oat…`), even alongside a valid
- * `Authorization: Bearer` — so the placeholder must not be sent at all. We swap
- * it for `ANTHROPIC_AUTH_TOKEN=placeholder`, which makes the SDK send
- * `Authorization: Bearer placeholder` (and no x-api-key); OneCLI then rewrites
- * that header to the real token via a generic vault secret.
- *
- * This lives on the gateway contribution rather than the `claude` provider
- * contribution because only the gateway lane can *remove* a key: the two are
- * merged gateway-last, so a provider can never unset what the gateway injected.
- * Gated on `.env` ANTHROPIC_AUTH_MODE=oauth.
- */
-export function applyAnthropicOauthMode(contribution: GatewayContribution): GatewayContribution {
-  const mode = readEnvFile(['ANTHROPIC_AUTH_MODE']).ANTHROPIC_AUTH_MODE?.toLowerCase();
-  if (mode !== 'oauth') return contribution;
-  if (!contribution.env || !('ANTHROPIC_API_KEY' in contribution.env)) return contribution;
-
-  const env = { ...contribution.env };
-  delete env.ANTHROPIC_API_KEY;
-  env.ANTHROPIC_AUTH_TOKEN = 'placeholder';
-  return { ...contribution, env };
+export function withProviderEnv(contribution: OneCLIContribution, baseUrl = anthropicBaseUrl): OneCLIContribution {
+  if (!baseUrl) return contribution;
+  return {
+    ...contribution,
+    env: { ...contribution.env, ANTHROPIC_BASE_URL: baseUrl, ANTHROPIC_AUTH_TOKEN: 'gateway-managed' },
+  };
 }
 
-/**
- * OneCLI's approvals capability: the SDK's manual-approval long-poll, mapped
- * to the neutral request shape. `listPending`/`decide` are deliberately
- * absent — the gateway does not redeliver un-decided requests on reconnect
- * and the SDK exposes no late-decision surface, so the capability flags
- * honestly say so and the approvals module degrades accordingly.
- */
-function onecliApprovalSource(): GatewayApprovalSource {
+function stopHealthMonitor(): void {
+  if (healthTimer) clearInterval(healthTimer);
+  healthTimer = null;
+}
+
+async function probeHealth(): Promise<void> {
+  if (probing || liveLeases.size === 0) return;
+  probing = true;
+  try {
+    const response = await fetch(healthUrl, { signal: AbortSignal.timeout(5_000) });
+    if (!response.ok) throw new Error(`status ${response.status}`);
+  } catch (err) {
+    const reason = 'OneCLI gateway unavailable';
+    log.error(reason, { err });
+    stopHealthMonitor();
+    for (const lease of liveLeases) {
+      lease.unavailable = reason;
+      lease.notify?.(reason);
+    }
+  } finally {
+    probing = false;
+  }
+}
+
+function monitorLease(signal: AbortSignal): Pick<GatewaySessionLease, 'onUnavailable'> {
+  const lease: { unavailable?: string; notify?: (reason: string) => void } = {};
+  liveLeases.add(lease);
+  if (!healthTimer) {
+    healthTimer = setInterval(() => void probeHealth(), 5_000);
+    healthTimer.unref();
+  }
+  const close = () => {
+    liveLeases.delete(lease);
+    if (liveLeases.size === 0) stopHealthMonitor();
+  };
+  if (signal.aborted) close();
+  else signal.addEventListener('abort', close, { once: true });
   return {
-    subscribe(handler) {
-      const handle = onecli.configureManualApproval(async (request) =>
-        // The SDK's ApprovalRequest is structurally the neutral shape (the
-        // hosted gateway's `summary` rides as an extra field).
-        handler(request as unknown as GatewayApprovalRequest),
-      );
-      return { stop: () => handle.stop() };
+    onUnavailable(report) {
+      lease.notify = report;
+      if (lease.unavailable) report(lease.unavailable);
     },
   };
 }
 
-registerGatewayProvider('onecli', () => ({
-  kind: 'onecli',
-  approvals: onecliApprovalSource,
-  async contribute({ key, groupName }) {
-    // OneCLI agent identifier is always the agent group id — stable across
-    // sessions and reversible via getAgentGroup() for approval routing.
-    await onecli.ensureAgent({ name: groupName, identifier: key.agentGroupId });
-    const args: string[] = [];
-    const applied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: key.agentGroupId });
-    if (!applied) {
-      throw new Error('OneCLI gateway not applied — refusing to spawn container without credentials');
+async function ensureSession(input: GatewaySessionInput, signal: AbortSignal): Promise<GatewaySessionLease> {
+  // The OneCLI agent identifier is always the agent group id — stable across
+  // sessions and reversible via getAgentGroup() for approval routing.
+  await onecli.ensureAgent({ name: input.groupName, identifier: input.key.agentGroupId });
+  let config = await onecli.getContainerConfig({ agent: input.key.agentGroupId });
+  if (needsCodexAccountId(config)) {
+    config = withCodexAccountId(config, discoverCodexAccountId(input.key.agentGroupId));
+  }
+  log.info('OneCLI gateway applied', { agentGroupId: input.key.agentGroupId, sessionId: input.key.sessionId });
+  return {
+    ...monitorLease(signal),
+    contribution: {
+      ...withProviderEnv(contributionFromConfig(config, input.key.agentGroupId)),
+      networkAccess: {
+        endpoint: 'host.docker.internal',
+        target: { kind: 'runtime', identity: gatewayContainer },
+      },
+    },
+  };
+}
+
+async function subscribeApprovals(
+  decide: (request: GatewayApprovalRequest) => Promise<'approve' | 'deny'>,
+  signal: AbortSignal,
+  _resolved?: (requestId: string) => Promise<void>,
+  scope?: GatewayApprovalScope,
+): Promise<void> {
+  if (!scope) throw new Error('OneCLI approval subscription requires installation ownership scope');
+  const subscribedAt = Date.now();
+  const client = new ApprovalClient(
+    onecliUrl || 'https://api.onecli.sh',
+    onecliApiKey || '',
+    process.env.ONECLI_GATEWAY_URL || null,
+    process.env.ONECLI_PROJECT_ID || null,
+  );
+  let stopped = false;
+  const stop = () => {
+    if (!stopped) {
+      stopped = true;
+      client.stop();
     }
-    log.info('OneCLI gateway applied', { agentGroupId: key.agentGroupId, sessionId: key.sessionId });
-    return applyAnthropicOauthMode(contributionFromArgs(args, key.agentGroupId));
+  };
+  if (signal.aborted) return;
+  signal.addEventListener('abort', stop, { once: true });
+  try {
+    // Unlike configureManualApproval, start exposes gateway-URL discovery failures.
+    await client.start(async (request: ApprovalRequest) => {
+      // The local gateway poll is shared by installations. Throwing from the
+      // pinned SDK callback submits no decision and leaves the request pending.
+      // Keep this outside the deny-on-translation-error block, even for stale
+      // requests: this copy has no authority over another copy's requests.
+      if (!(await scope.ownsAgentGroup(request.agent?.externalId ?? ''))) {
+        throw new Error('OneCLI approval belongs to another installation');
+      }
+      if (signal.aborted || Date.parse(request.createdAt) < subscribedAt) return 'deny';
+      try {
+        return await decide(toGatewayApprovalRequest(request));
+      } catch (err) {
+        log.error('OneCLI approval translation failed closed', { requestId: request.id, err });
+        return 'deny';
+      }
+    });
+  } finally {
+    signal.removeEventListener('abort', stop);
+    stop();
+  }
+}
+
+function toGatewayApprovalRequest(request: ApprovalRequest): GatewayApprovalRequest {
+  return {
+    id: request.id,
+    trigger: 'policy',
+    destination: { host: request.host, method: request.method },
+    agentGroupId: request.agent.externalId ?? '',
+    createdAt: request.createdAt,
+    expiresAt: request.expiresAt,
+    summary: normalizeGatewayApprovalSummary(
+      { agent: request.agent.name, method: request.method, host: request.host, path: request.path },
+      (request as ApprovalRequest & { summary?: ApprovalSummary }).summary,
+    ),
+    title: 'Credentials Request',
+    question: buildQuestion(request, request.agent.name),
+    audit: { method: request.method, host: request.host, path: request.path },
+  };
+}
+
+interface ApprovalSummary {
+  action?: string;
+  details?: { label: string; value: string }[];
+}
+
+function safeApprovalText(value: string): string {
+  return value.replace(/[<>&`*_~[\]()]/g, '_').replace(/[\0\r]/g, '');
+}
+
+function buildQuestion(request: ApprovalRequest, agentName: string): string {
+  const lines = [`*Agent:* \`${safeApprovalText(agentName)}\``];
+  const summary = (request as ApprovalRequest & { summary?: ApprovalSummary }).summary;
+  if (summary?.details?.length) {
+    if (summary.action) lines.push(`*Action:* \`${safeApprovalText(summary.action)}\``);
+    let budget = 2_200;
+    for (const { label, value } of summary.details) {
+      if (budget <= 0) break;
+      const raw = safeApprovalText(typeof value === 'string' ? value : (JSON.stringify(value) ?? String(value)));
+      const shown = raw.slice(0, Math.min(900, budget));
+      const safeLabel = safeApprovalText(String(label));
+      lines.push(shown.includes('\n') ? `*${safeLabel}:*\n\`\`\`\n${shown}\n\`\`\`` : `*${safeLabel}:* \`${shown}\``);
+      budget -= shown.length + String(label).length + 8;
+    }
+  } else {
+    lines.push(`\`${safeApprovalText(`${request.method} ${request.host}${request.path.split(/[?#]/, 1)[0]}`)}\``);
+  }
+  return lines.join('\n').slice(0, 2_600);
+}
+
+registerGatewayProvider({
+  kind: 'onecli',
+  connections: {
+    async connect() {
+      const consoleUrl = process.env.ONECLI_CONSOLE_URL || env.ONECLI_CONSOLE_URL;
+      return consoleUrl
+        ? {
+            status: 'action_required' as const,
+            action: 'operator_console' as const,
+            connect_url: consoleUrl,
+            message:
+              'Connect the account in OneCLI and grant access to the agent, then retry the original request. A native connect_url returned by the gateway can be used directly.',
+          }
+        : {
+            status: 'unsupported' as const,
+            message:
+              'Use the native connect_url returned by OneCLI, or ask the operator to set ONECLI_CONSOLE_URL for a console handoff. Do not guess a dashboard URL from an API URL.',
+          };
+    },
   },
-}));
+  agentSkills: ['onecli-gateway'],
+  sessions: { ensure: ensureSession },
+  approvals: { legacyActions: ['onecli_credential'], subscribe: subscribeApprovals },
+});

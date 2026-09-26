@@ -11,7 +11,7 @@
   },
   {
     "name": "@openai/codex",
-    "version": "0.145.0",
+    "version": "0.157.1",
     "onlyBuilt": true
   }
 ]
